@@ -1,9 +1,9 @@
 package event
 
 import (
-	"bytes"
-	"encoding/json"
-
+	"github.com/Akegarasu/blivedm-go/pb"
+	"github.com/collamen/bililive-monitor/internal/utils"
+	"github.com/gogo/protobuf/proto"
 	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
 )
@@ -112,35 +112,72 @@ type Medal struct {
 // data: 原始弹幕 JSON 数据。
 func (b *Bullet) Parse(data []byte) {
 	// 将原始字节数据转换为字符串，使用 gjson 获取 info 字段（弹幕详细信息）
-	str := bytes.NewBuffer(data).String()
+	str := utils.BytesToString(data)
+	parsed := gjson.Parse(str)
 	info := gjson.Get(str, "info")
+	b.Raw = str
 
 	// 解析弹幕附加属性 Extra
 	ext := new(Extra)
-	err := json.Unmarshal([]byte(info.Get("0.15.extra").String()), ext)
+	err := utils.UnmarshalStr(info.Get("0.15.extra").String(), ext)
 	if err != nil {
 		log.Error("parse bullet extra failed")
 	}
+	b.Extra = ext
 
 	// 解析弹幕表情信息 Emoticon
 	emo := new(Emoticon)
-	err = json.Unmarshal([]byte(info.Get("0.13").String()), emo)
+	err = utils.UnmarshalStr(info.Get("0.13").String(), emo)
 	if err != nil {
 		log.Error("parse bullet emoticon failed")
 	}
+	b.Emoticon = emo
 
-	b.Content = info.Get("1").String()
+	// --- 解析弹幕基础信息 ---
+	b.Content = info.Get("1").String()   //弹幕内容
+	b.Type = int(info.Get("0.12").Int()) // 弹幕类型 (0: 文本, 1: 表情)
+	b.Timestamp = info.Get("0.4").Int()  // 弹幕发送时间戳
+
+	// 解析发送者用户信息
+	userInfo := info.Get("2")
+	medalInfo := info.Get("3")
 	b.Sender = &User{
-		Uid:   int(info.Get("2.0").Int()), // 用户 UID
-		Uname: info.Get("2.1").String(),   // 用户昵称
-		Medal: &Medal{ // 用户勋章信息
-			Name:   info.Get("3.1").String(),   // 勋章名称
-			Level:  int(info.Get("3.0").Int()), // 勋章等级
-			UpName: info.Get("3.2").String(),   // 主播昵称
+		// 用户基础信息
+		Uid:          int(userInfo.Get("0").Int()), // 用户 UID
+		Uname:        userInfo.Get("1").String(),   // 用户昵称
+		Admin:        userInfo.Get("2").Bool(),     // 是否为房管
+		MobileVerify: userInfo.Get("6").Bool(),     // 是否绑定手机
+		Urank:        int(userInfo.Get("5").Int()), // 用户排名
+		UserLevel:    userInfo.Get("4.0").Int(),    // 用户等级
+		GuardLevel:   int(info.Get("7").Int()),     // 舰队等级 (在 info[7] 中)
+		// 粉丝勋章信息
+		Medal: &Medal{
+			Level:    int(medalInfo.Get("0").Int()),  // 勋章等级
+			Name:     medalInfo.Get("1").String(),    // 勋章名称
+			UpName:   medalInfo.Get("2").String(),    // 勋章对应的主播昵称
+			UpRoomId: int(medalInfo.Get("3").Int()),  // 勋章对应的主播房间号
+			Color:    int(medalInfo.Get("4").Int()),  // 勋章颜色
+			UpUid:    int(medalInfo.Get("12").Int()), // 勋章对应的主播UID
 		},
 	}
-	b.Extra = ext
-	b.Emoticon = emo
-	b.Type = int(info.Get("0.12").Int())
-	b.Timestamp = info.Get("0.4").Int()
+
+	// --- 处理 dm_v2 字段，获取更精确的弹幕内容 ---
+	// B站有时会将弹幕内容（特别是表情）编码后放在 dm_v2 字段
+	dmv2Content := parsed.Get("dm_v2").String()
+	if dmv2Content != "" {
+		// dm_v2 是 Base64 编码的 Protobuf 数据
+		decoded, err := utils.B64Decode(dmv2Content)
+		if err != nil {
+			log.Error("failed to decode dm_v2: ", err)
+			return // 解码失败则直接返回，使用 info[1] 的内容
+		}
+
+		dmv2 := new(pb.Dm)
+		err = proto.Unmarshal(decoded, dmv2)
+		if err != nil {
+			log.Error("failed to unmarshal dm_v2 protobuf: ", err)
+			return // 反序列化失败则直接返回，使用 info[1] 的内容
+		}
+		b.Content = dmv2.Content
+	}
 }
